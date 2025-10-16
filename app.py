@@ -12,20 +12,11 @@ app = Flask(__name__)
 CORS(app)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
 
-
-def build_32_cards():
-    cards = deepcopy(MYTH_CARDS_TEMPLATE)
-    i = 0
-    while len(cards) < 32:
-        base = deepcopy(MYTH_CARDS_TEMPLATE[i % len(MYTH_CARDS_TEMPLATE)])
-        base['name'] = f"{base['name']} {1 + (len(cards) // len(MYTH_CARDS_TEMPLATE))}"
-        cards.append(base)
-        i += 1
-    for idx, c in enumerate(cards[:32]):
-        c['code'] = CODES[idx]
-        # URL absoluta para que funcione en React
-        c['img'] = 'http://localhost:5000/static/zeus.jpg'
-    return cards[:32]
+# --- Constantes ---
+CARDS_PER_PACK = 8
+TOTAL_PACKS = 4
+TOTAL_CARDS = CARDS_PER_PACK * TOTAL_PACKS
+GAME_DURATION = 1800  # 30 minutos en segundos
 
 # --- Utiles: generar código de sala ---
 def gen_room_code(n=5):
@@ -79,7 +70,6 @@ def build_32_cards():
         i += 1
     for idx, c in enumerate(cards[:32]):
         c['code'] = CODES[idx]
-        # URL COMPLETA hacia tu backend
         c['img'] = 'http://localhost:5000/static/zeus.jpg'
     return cards[:32]
 
@@ -104,11 +94,12 @@ def create_room():
         "last_play_attr": None,
         "created_at": time.time(),
         "timer_thread": None,
-        "cards": build_32_cards()
+        "cards": build_32_cards(),
+        "host": host_name
     }
     return jsonify({"room": room})
 
-# --- Socket handlers (igual que antes) ---
+# --- Socket handlers ---
 @socketio.on("connect")
 def on_connect():
     print("Cliente conectado:", request.sid)
@@ -118,31 +109,43 @@ def on_connect():
 def on_disconnect():
     print("Cliente desconectado:", request.sid)
     for room, g in list(games.items()):
-        removed = False
-        for p in list(g["players"]):
-            if p.get("sid") == request.sid:
-                g["players"].remove(p)
-                removed = True
-        if removed:
+        g["players"] = [p for p in g["players"] if p.get("sid") != request.sid]
+        if g["players"]:
             emit("players_updated", {"players":[p["name"] for p in g["players"]]}, to=room)
+        else:
+            # Si no quedan jugadores, eliminar la partida
+            del games[room]
 
 @socketio.on("join_room")
 def handle_join(data):
     room = data.get("room")
     name = data.get("name") or "Player"
     sid = request.sid
+    
     if room not in games:
-        emit("error", {"msg":"Sala no encontrada"})
+        emit("error", {"msg":"Sala no encontrada"}, to=sid)
         return
-    if len(games[room]["players"]) >= 7:
-        emit("error", {"msg":"Sala llena"})
+    
+    g = games[room]
+    
+    # Verificar si el nombre ya existe en la sala
+    if any(p["name"] == name for p in g["players"]):
+        emit("error", {"msg":"Nombre ya existe en esta sala"}, to=sid)
         return
+        
+    if len(g["players"]) >= 7:
+        emit("error", {"msg":"Sala llena"}, to=sid)
+        return
+        
     player = {"sid": sid, "name": name, "stack": []}
-    games[room]["players"].append(player)
+    g["players"].append(player)
     join_room(room)
+    
     emit("joined_room", {"room":room, "name":name}, to=sid)
-    emit("players_updated", {"players":[p["name"] for p in games[room]["players"]]}, to=room)
-    if len(games[room]["players"]) == 7 and not games[room]["started"]:
+    emit("players_updated", {"players":[p["name"] for p in g["players"]]}, to=room)
+    
+    # Si hay 7 jugadores, iniciar automáticamente
+    if len(g["players"]) == 7 and not g["started"]:
         start_game(room)
 
 @socketio.on("start_game")
@@ -166,94 +169,166 @@ def start_game(room):
     random.shuffle(deck)
     players = g["players"]
     n = len(players)
+
+    # Repartir cartas
     for i, card in enumerate(deck):
-        players[i % n]["stack"].append(card)
-    order_codes = CODES
-    start_idx = 0
-    found = False
-    for code in order_codes:
-        for idx, p in enumerate(players):
-            top = p["stack"][0] if p["stack"] else None
-            if top and top.get("code") == code:
-                start_idx = idx
-                found = True
-                break
-        if found:
-            break
-    g["turn_index"] = start_idx
+        players[i % n]["stack"].append(deepcopy(card))
+
+    # Determinar quién empieza según las reglas
+    start_player = determine_starting_player(players)
+    g["turn_index"] = players.index(start_player)
+
+    # Iniciar temporizador de 30 minutos
     def timer_task(room_code):
-        time.sleep(60*30)
+        time.sleep(GAME_DURATION)
         finalize_by_time(room_code)
+    
     t = threading.Thread(target=timer_task, args=(room,), daemon=True)
     g["timer_thread"] = t
     t.start()
-    emit("game_started", {"players":[p["name"] for p in players], "turn_index":g["turn_index"]}, to=room)
-    stacks = {p["name"]: len(p["stack"]) for p in players}
-    emit("stacks_update", {"stacks":stacks}, to=room)
-    current = players[g["turn_index"]]
-    top_card = current["stack"][0] if current["stack"] else None
-    if top_card:
-        socketio.emit("your_turn", {"player": current["name"], "card": top_card}, to=current["sid"])
-    emit("turn_changed", {"turn_index": g["turn_index"], "turn_name": current["name"]}, to=room)
+
+    # Notificar inicio del juego
+    emit("game_started", {}, to=room)
+
+    # Enviar estado inicial
+    update_game_state(room)
+
+    # Notificar turno actual
+    current_player = players[g["turn_index"]]
+    emit("turn_changed", {"turn_name": current_player["name"]}, to=room)
+
+def determine_starting_player(players):
+    """Determina el jugador inicial según las reglas"""
+    priority_cards = ["1A", "1B", "1C", "1D", "2A", "2B", "2C", "2D"]
+    
+    for card_code in priority_cards:
+        for player in players:
+            if player["stack"] and player["stack"][0].get("code") == card_code:
+                return player
+    
+    # Si ninguna carta prioritaria está en juego, usar el primer jugador
+    return players[0]
+
+def update_game_state(room):
+    """Actualiza el estado del juego para todos los jugadores"""
+    g = games[room]
+    stacks = {p["name"]: len(p["stack"]) for p in g["players"]}
+    
+    # Enviar stacks a todos
+    emit("stacks_update", {"stacks": stacks}, to=room)
+    
+    # Enviar carta superior a cada jugador
+    for p in g["players"]:
+        top_card = p["stack"][0] if p["stack"] else None
+        socketio.emit("your_top_card", {"card": top_card}, to=p["sid"])
 
 @socketio.on("choose_attribute")
 def on_choose_attribute(data):
     room = data.get("room")
     attr = data.get("attr")
     sid = request.sid
+    
     if room not in games:
-        emit("error", {"msg":"Sala no encontrada"})
+        emit("error", {"msg":"Sala no encontrada"}, to=sid)
         return
+        
     g = games[room]
-    current = g["players"][g["turn_index"]]
-    if current["sid"] != sid:
-        emit("error", {"msg":"No es tu turno"})
+    current_player = g["players"][g["turn_index"]]
+    
+    if current_player["sid"] != sid:
+        emit("error", {"msg":"No es tu turno"}, to=sid)
         return
+
+    g["last_play_attr"] = attr
+    emit("attribute_selected", {"attr": attr, "player": current_player["name"]}, to=room)
+
+    # Resolver la ronda inmediatamente
+    resolve_round(room)
+
+def resolve_round(room):
+    g = games[room]
+    attr = g["last_play_attr"]
     plays = []
+    
+    # Cada jugador juega su carta superior
     for p in g["players"]:
         if p["stack"]:
-            card = p["stack"].pop(0)
-            plays.append({"player": p["name"], "card": card})
+            card = p["stack"].pop(0)  # Tomar carta superior
             g["pile"].append(card)
+            plays.append({"player": p["name"], "card": card, "value": card["attrs"].get(attr, 0)})
         else:
-            plays.append({"player": p["name"], "card": None})
-    g["last_play_attr"] = attr
-    emit("round_played", {"plays":plays, "attr":attr, "pile_count": len(g["pile"])}, to=room)
-    best = None
-    winners = []
-    for x in plays:
-        c = x["card"]
-        if not c: continue
-        v = c["attrs"].get(attr)
-        if v is None: continue
-        if best is None or v > best:
-            best = v
-            winners = [x["player"]]
-        elif v == best:
-            winners.append(x["player"])
+            plays.append({"player": p["name"], "card": None, "value": -1})
+
+    # Enviar resultado de la ronda
+    emit("round_played", {
+        "plays": plays, 
+        "attr": attr, 
+        "pile_count": len(g["pile"])
+    }, to=room)
+
+    # Determinar ganador
+    valid_plays = [p for p in plays if p["value"] >= 0]
+    if not valid_plays:
+        # No hay cartas válidas, empate
+        emit("round_tie", {"winners": []}, to=room)
+        next_turn(room)
+        return
+
+    max_value = max(p["value"] for p in valid_plays)
+    winners = [p["player"] for p in valid_plays if p["value"] == max_value]
+
     if len(winners) == 1:
+        # Hay un ganador único
         winner_name = winners[0]
-        for p in g["players"]:
-            if p["name"] == winner_name:
-                p["stack"].extend(g["pile"])
-                g["pile"] = []
-                g["turn_index"] = g["players"].index(p)
-                break
-        stacks = {p["name"]: len(p["stack"]) for p in g["players"]}
-        emit("round_winner", {"winner": winner_name, "stacks": stacks}, to=room)
+        winner = next(p for p in g["players"] if p["name"] == winner_name)
+        
+        # El ganador recoge todas las cartas
+        winner["stack"].extend(g["pile"])
+        g["pile"] = []
+        
+        # El ganador será el siguiente en jugar
+        g["turn_index"] = g["players"].index(winner)
+        
+        emit("round_winner", {
+            "winner": winner_name, 
+            "stacks": {p["name"]: len(p["stack"]) for p in g["players"]}
+        }, to=room)
+        
+        # Verificar si el ganador tiene todas las cartas
+        if len(winner["stack"]) == TOTAL_CARDS:
+            emit("game_over", {"winner": winner_name}, to=room)
+            return
+            
     else:
-        emit("round_tie", {"winners": winners, "pile_count": len(g["pile"])}, to=room)
-    alive = [p for p in g["players"] if p["stack"]]
-    if len(alive) == 1:
-        emit("game_over", {"winner": alive[0]["name"]}, to=room)
-    else:
-        current = g["players"][g["turn_index"]]
-        top_card = current["stack"][0] if current["stack"] else None
-        if top_card:
-            socketio.emit("your_turn", {"player": current["name"], "card": top_card}, to=current["sid"])
-        emit("turn_changed", {"turn_index": g["turn_index"], "turn_name": current["name"]}, to=room)
+        # Empate - las cartas se quedan en la pila
+        emit("round_tie", {"winners": winners}, to=room)
+
+    # Siguiente turno
+    next_turn(room)
+
+def next_turn(room):
+    g = games[room]
+    
+    # Actualizar estado del juego
+    update_game_state(room)
+    
+    # Notificar siguiente turno
+    current_player = g["players"][g["turn_index"]]
+    emit("turn_changed", {"turn_name": current_player["name"]}, to=room)
+
+def finalize_by_time(room):
+    if room not in games:
+        return
+        
+    g = games[room]
     stacks = {p["name"]: len(p["stack"]) for p in g["players"]}
-    emit("stacks_update", {"stacks": stacks}, to=room)
+    max_cards = max(stacks.values())
+    winners = [name for name, count in stacks.items() if count == max_cards]
+    
+    if len(winners) == 1:
+        emit("game_over", {"winner": winners[0]}, to=room)
+    else:
+        emit("game_over", {"winner": winners, "tie": True}, to=room)
 
 @socketio.on("leave_room")
 def on_leave(data):
@@ -264,18 +339,6 @@ def on_leave(data):
         g["players"] = [p for p in g["players"] if p["sid"] != sid]
         leave_room(room)
         emit("players_updated", {"players":[p["name"] for p in g["players"]]}, to=room)
-
-def finalize_by_time(room):
-    if room not in games:
-        return
-    g = games[room]
-    stacks = {p["name"]: len(p["stack"]) for p in g["players"]}
-    max_cards = max(stacks.values()) if stacks else 0
-    winners = [n for n,c in stacks.items() if c == max_cards]
-    if len(winners) == 1:
-        socketio.emit("game_over", {"winner": winners[0]}, to=room)
-    else:
-        socketio.emit("game_over", {"winner": winners, "tie": True}, to=room)
 
 if __name__ == "__main__":
     print("Iniciando Card Match Battle backend en http://127.0.0.1:5000")
